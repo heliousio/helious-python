@@ -7,6 +7,9 @@
 // are the documented envelope (summary, source, data, meta); the data part is
 // left untyped on purpose: the API documents it per endpoint, and a wrong
 // static type would be worse than none.
+//
+// The version of each client is read from its own packaging file
+// (pyproject.toml, package.json), so there is one place to bump.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -17,8 +20,17 @@ if (!specPath || !pyOut || !tsOut) {
   process.exit(2);
 }
 const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
-const VERSION = "0.1.0";
 const BASE = "https://api.helious.io";
+
+function readVersion(file, pattern, fallback) {
+  try {
+    const m = fs.readFileSync(file, "utf8").match(pattern);
+    if (m) return m[1];
+  } catch {}
+  return fallback;
+}
+const PY_VERSION = readVersion(path.join(pyOut, "pyproject.toml"), /^version\s*=\s*"([^"]+)"/m, "0.0.0");
+const TS_VERSION = readVersion(path.join(tsOut, "package.json"), /"version"\s*:\s*"([^"]+)"/, "0.0.0");
 
 // path -> method name, in the order the docs present them.
 const NAMES = {
@@ -56,6 +68,15 @@ const NAMES = {
   "GET /v1/squawk/clip/{clip_id}": "squawk_clip",
 };
 
+// Body fields the clients do not expose. `stream` switches /v1/ask to
+// server-sent events, which a JSON client cannot read.
+const HIDDEN_BODY_FIELDS = { "POST /v1/ask": new Set(["stream"]) };
+
+// Methods that get a long read timeout: Ask Helious answers after the model finishes.
+const SLOW = new Set(["POST /v1/ask"]);
+
+const PY_KEYWORDS = new Set(["False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield", "body", "params", "self"]);
+
 function resolve(obj) {
   if (obj && obj.$ref) {
     const parts = obj.$ref.replace(/^#\//, "").split("/");
@@ -68,6 +89,31 @@ function resolve(obj) {
 
 function snakeToCamel(s) {
   return s.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
+}
+
+function pyIdent(name) {
+  let id = name.replace(/[^A-Za-z0-9_]/g, "_");
+  if (/^[0-9]/.test(id)) id = "_" + id;
+  if (PY_KEYWORDS.has(id)) id += "_";
+  return id;
+}
+
+function tsIdent(name) {
+  let id = snakeToCamel(name.replace(/[^A-Za-z0-9_]/g, "_"));
+  if (/^[0-9]/.test(id)) id = "_" + id;
+  return id;
+}
+
+// Every /v1 path in the spec must be in the table, so a new endpoint cannot be skipped silently.
+const specKeys = [];
+for (const [p, methods] of Object.entries(spec.paths)) {
+  if (!p.startsWith("/v1/")) continue;
+  for (const verb of Object.keys(methods)) if (["get", "post", "put", "delete", "patch"].includes(verb)) specKeys.push(`${verb.toUpperCase()} ${p}`);
+}
+const missing = specKeys.filter((k) => !NAMES[k]);
+if (missing.length) {
+  console.error("spec has /v1 operations the name table does not know:\n  " + missing.join("\n  "));
+  process.exit(1);
 }
 
 const endpoints = [];
@@ -83,6 +129,7 @@ for (const [key, name] of Object.entries(NAMES)) {
   for (const raw of op.parameters || []) {
     const prm = resolve(raw);
     if (!prm || !prm.name) continue;
+    if (prm.in !== "path" && prm.in !== "query") continue; // headers and cookies are not method arguments
     const entry = {
       name: prm.name,
       type: prm.schema?.type || "string",
@@ -95,21 +142,26 @@ for (const [key, name] of Object.entries(NAMES)) {
   if (op.requestBody) {
     const schema = resolve(op.requestBody.content?.["application/json"]?.schema);
     if (schema) {
-      body = Object.entries(schema.properties || {}).map(([n, s]) => ({
-        name: n,
-        type: s.type || "string",
-        required: (schema.required || []).includes(n),
-        description: (s.description || "").replace(/\s+/g, " ").trim(),
-      }));
+      const hidden = HIDDEN_BODY_FIELDS[key] || new Set();
+      body = Object.entries(schema.properties || {})
+        .filter(([n]) => !hidden.has(n))
+        .map(([n, s]) => ({
+          name: n,
+          type: s.type || "string",
+          required: (schema.required || []).includes(n),
+          description: (s.description || "").replace(/\s+/g, " ").trim(),
+        }));
     }
   }
   if (body) {
-    const bodyNames = new Set(body.map((b) => b.name));
+    // A query parameter the body also carries (or that is hidden) is not exposed twice.
+    const bodyNames = new Set([...body.map((b) => b.name), ...(HIDDEN_BODY_FIELDS[key] || [])]);
     for (let i = queryParams.length - 1; i >= 0; i--) if (bodyNames.has(queryParams[i].name)) queryParams.splice(i, 1);
   }
   const ok = op.responses?.["200"];
   const binary = !!ok?.content?.["audio/mpeg"];
   endpoints.push({
+    key,
     verb,
     path: p,
     name,
@@ -120,20 +172,27 @@ for (const [key, name] of Object.entries(NAMES)) {
     queryParams,
     body,
     binary,
+    slow: SLOW.has(key),
   });
 }
 
 const PY_TYPES = { string: "str", integer: "int", boolean: "bool", number: "float" };
 const TS_TYPES = { string: "string", integer: "number", boolean: "boolean", number: "number" };
 
+// ------------------------------------------------------------------- Python
+
+function pyText(s) {
+  return s.replace(/\\/g, "\\\\").replace(/"""/g, '\\"\\"\\"');
+}
+
 function pyDoc(e) {
-  const lines = [e.summary + "."];
-  if (e.description) lines.push("", e.description);
+  const lines = [pyText(e.summary) + "."];
+  if (e.description) lines.push("", pyText(e.description));
   const params = [...e.pathParams, ...e.queryParams, ...(e.body || [])];
   if (params.length) {
     lines.push("", "Args:");
     for (const q of params) {
-      lines.push(`    ${q.name}: ${q.description || (q.required ? "required." : "optional.")}`);
+      lines.push(`    ${pyIdent(q.name)}: ${pyText(q.description || (q.required ? "required." : "optional."))}`);
     }
   }
   lines.push("", `${e.verb} ${e.path}`);
@@ -144,30 +203,32 @@ function pyMethod(e, isAsync) {
   const aw = isAsync ? "await " : "";
   const df = isAsync ? "async def" : "def";
   const sig = ["self"];
-  for (const p of e.pathParams) sig.push(`${p.name}: ${PY_TYPES[p.type] || "str"}`);
+  for (const p of e.pathParams) sig.push(`${pyIdent(p.name)}: ${PY_TYPES[p.type] || "str"}`);
   const opt = [...e.queryParams, ...(e.body || [])];
   const requiredBody = opt.filter((q) => q.required);
   const optional = opt.filter((q) => !q.required);
-  for (const q of requiredBody) sig.push(`${q.name}: ${PY_TYPES[q.type] || "str"}`);
+  for (const q of requiredBody) sig.push(`${pyIdent(q.name)}: ${PY_TYPES[q.type] || "str"}`);
   if (optional.length) sig.push("*");
-  for (const q of optional) sig.push(`${q.name}: ${PY_TYPES[q.type] || "str"} | None = None`);
+  for (const q of optional) sig.push(`${pyIdent(q.name)}: ${PY_TYPES[q.type] || "str"} | None = None`);
   let pathExpr = JSON.stringify(e.path);
   if (e.pathParams.length) {
-    pathExpr = "f" + JSON.stringify(e.path).replace(/\{(\w+)\}/g, "{_seg($1)}");
+    pathExpr = "f" + JSON.stringify(e.path).replace(/\{(\w+)\}/g, (_, n) => `{_seg(${pyIdent(n)})}`);
   }
+  const q = e.queryParams.map((x) => `${JSON.stringify(x.name)}: ${pyIdent(x.name)}`).join(", ");
+  const slow = e.slow ? ", slow=True" : "";
   const lines = [];
   lines.push(`    ${df} ${e.name}(${sig.join(", ")}) -> ${e.binary ? "bytes" : "Envelope"}:`);
   lines.push(`        """${pyDoc(e).trimStart()}`);
   lines.push(`        """`);
   if (e.body) {
-    lines.push(`        body = _body({${e.body.map((b) => `${JSON.stringify(b.name)}: ${b.name}`).join(", ")}})`);
-    lines.push(`        params = _clean({${e.queryParams.map((q) => `${JSON.stringify(q.name)}: ${q.name}`).join(", ")}})`);
-    lines.push(`        return ${aw}self._request("${e.verb}", ${pathExpr}, params=params, json=body)`);
+    lines.push(`        body = _body({${e.body.map((b) => `${JSON.stringify(b.name)}: ${pyIdent(b.name)}`).join(", ")}})`);
+    lines.push(`        params = _clean({${q}})`);
+    lines.push(`        return ${aw}self._request("${e.verb}", ${pathExpr}, params=params, json=body${slow})`);
   } else if (e.binary) {
-    lines.push(`        return ${aw}self._request_bytes("${e.verb}", ${pathExpr}, params=_clean({${e.queryParams.map((q) => `${JSON.stringify(q.name)}: ${q.name}`).join(", ")}}))`);
+    lines.push(`        return ${aw}self._request_bytes("${e.verb}", ${pathExpr}, params=_clean({${q}}))`);
   } else {
-    lines.push(`        params = _clean({${e.queryParams.map((q) => `${JSON.stringify(q.name)}: ${q.name}`).join(", ")}})`);
-    lines.push(`        return ${aw}self._request("${e.verb}", ${pathExpr}, params=params)`);
+    lines.push(`        params = _clean({${q}})`);
+    lines.push(`        return ${aw}self._request("${e.verb}", ${pathExpr}, params=params${slow})`);
   }
   return lines.join("\n");
 }
@@ -188,8 +249,14 @@ the Helious news wire, from https://api.helious.io.
 
 Every method returns the API's envelope: "summary" (the answer as a
 sentence), "source" (who to credit and the page to link), "data" (the raw
-payload) and "meta". Errors raise HeliousError with the HTTP status
-and the API's error code.
+payload) and "meta". A plan wall is not an error: the call answers 200 with
+"data.locked" set and "next_step" saying what the plan would need. A non-2xx
+answer raises HeliousError with the HTTP status and the API's error code.
+
+Retries: GET requests are retried twice on a connection failure or a
+502/503/504, unless the server asks for a longer wait. POST requests (Ask
+Helious) are never re-sent, because a question is charged when it is
+answered.
 
 This file is generated from the public OpenAPI document by
 "tools/generate.mjs" in the repository. Edit the generator, not this file.
@@ -205,21 +272,27 @@ from urllib.parse import quote
 
 import httpx
 
-__version__ = "${VERSION}"
+__version__ = "${PY_VERSION}"
 __all__ = ["Helious", "AsyncHelious", "Envelope", "Source", "HeliousError"]
 
 DEFAULT_BASE_URL = "${BASE}"
+DEFAULT_TIMEOUT = 30.0
+SLOW_READ_TIMEOUT = 120.0
 _RETRY_STATUSES = {502, 503, 504}
+_MAX_RETRY_AFTER = 10.0
 
 
 class HeliousError(Exception):
     """A non-2xx answer from the API.
 
-    "status" is the HTTP status. "code" is the API's error code when it
-    sent one ("rate_limited", "out_of_credits", "plan_required",
-    "bad_request" and so on). "body" is the parsed JSON body, which for
-    "out_of_credits" carries "credits_left", "resets_on" and the links
-    to top up or upgrade.
+    "status" is the HTTP status. "code" is the API's error code when it sent
+    one: "bad_key" (401), "rate_limited" and "out_of_credits" (429),
+    "daily_cap", "bad_request" (400), "bad_parameter" (422), "not_found"
+    (404), "plan_limit" (403, the squawk clip), "clip_expired",
+    "ask_unavailable" and "ask_paused" (503). "body" is the parsed JSON body;
+    for "out_of_credits" it carries "credits_left", "resets_on" and the links
+    to top up or upgrade. "retry_after" is the Retry-After header in seconds
+    when the server sent one.
     """
 
     def __init__(self, status: int, message: str, code: str | None = None, body: Any = None, retry_after: float | None = None):
@@ -229,6 +302,9 @@ class HeliousError(Exception):
         self.message = message
         self.body = body
         self.retry_after = retry_after
+
+    def __reduce__(self):  # so the error survives pickling (multiprocessing, concurrent.futures)
+        return (HeliousError, (self.status, self.message, self.code, self.body, self.retry_after))
 
 
 @dataclass
@@ -279,6 +355,11 @@ class Envelope:
             raw=d,
         )
 
+    @property
+    def locked(self) -> bool:
+        """True when the plan does not reach this answer (the data carries "locked")."""
+        return bool(isinstance(self.data, dict) and self.data.get("locked"))
+
     def __getitem__(self, key: str) -> Any:
         return self.raw[key]
 
@@ -304,6 +385,16 @@ def _seg(value: Any) -> str:
     return quote(str(value), safe="")
 
 
+def _retry_after(resp: httpx.Response) -> float | None:
+    ra = resp.headers.get("retry-after")
+    if not ra:
+        return None
+    try:
+        return float(ra)
+    except ValueError:
+        return None
+
+
 def _raise_for(resp: httpx.Response) -> None:
     if 200 <= resp.status_code < 300:
         return
@@ -316,28 +407,33 @@ def _raise_for(resp: httpx.Response) -> None:
             err = body.get("error", body)
             if isinstance(err, dict):
                 code = err.get("code") or body.get("code")
-                message = err.get("message") or body.get("message") or message
+                message = err.get("message") or err.get("reason") or body.get("message") or body.get("reason") or message
             elif isinstance(err, str):
                 message = err
                 code = body.get("code")
     except ValueError:
         message = (resp.text or message)[:300]
-    retry_after = None
-    ra = resp.headers.get("retry-after")
-    if ra:
-        try:
-            retry_after = float(ra)
-        except ValueError:
-            retry_after = None
-    raise HeliousError(resp.status_code, message, code=code, body=body, retry_after=retry_after)
+    raise HeliousError(resp.status_code, message, code=code, body=body, retry_after=_retry_after(resp))
+
+
+def _may_retry(method: str, resp: httpx.Response | None, attempt: int, max_retries: int) -> bool:
+    """GET only, on 502/503/504, unless the server asks for a long wait."""
+    if method != "GET" or attempt >= max_retries or resp is None:
+        return False
+    if resp.status_code not in _RETRY_STATUSES:
+        return False
+    ra = _retry_after(resp)
+    return ra is None or ra <= _MAX_RETRY_AFTER
 
 
 class _Base:
-    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float = 30.0, max_retries: int = 2, user_agent: str | None = None):
+    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float = DEFAULT_TIMEOUT, max_retries: int = 2, user_agent: str | None = None):
         self.api_key = api_key if api_key is not None else os.environ.get("HELIOUS_API_KEY")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
+        # Ask Helious sends nothing until the answer is written, so its read timeout is longer.
+        self._slow_timeout = httpx.Timeout(timeout, read=max(timeout, SLOW_READ_TIMEOUT))
         self._headers = {
             "Accept": "application/json",
             "User-Agent": user_agent or f"helious-python/{__version__} httpx/{httpx.__version__}",
@@ -367,21 +463,25 @@ class Helious(_Base):
         while True:
             try:
                 resp = self._client.request(method, path, **kw)
-            except httpx.TransportError:
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # The request never reached the server, so a retry is safe for any method.
                 if attempt >= self.max_retries:
                     raise
                 time.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
-            if resp.status_code in _RETRY_STATUSES and attempt < self.max_retries:
+            if _may_retry(method, resp, attempt, self.max_retries):
                 time.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
             _raise_for(resp)
             return resp
 
-    def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None) -> Envelope:
-        resp = self._send(method, path, params=params or None, json=json)
+    def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None, slow: bool = False) -> Envelope:
+        kw: dict[str, Any] = {"params": params or None, "json": json}
+        if slow:
+            kw["timeout"] = self._slow_timeout
+        resp = self._send(method, path, **kw)
         return Envelope.from_dict(resp.json())
 
     def _request_bytes(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> bytes:
@@ -415,21 +515,24 @@ class AsyncHelious(_Base):
         while True:
             try:
                 resp = await self._client.request(method, path, **kw)
-            except httpx.TransportError:
+            except (httpx.ConnectError, httpx.ConnectTimeout):
                 if attempt >= self.max_retries:
                     raise
                 await asyncio.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
-            if resp.status_code in _RETRY_STATUSES and attempt < self.max_retries:
+            if _may_retry(method, resp, attempt, self.max_retries):
                 await asyncio.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
             _raise_for(resp)
             return resp
 
-    async def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None) -> Envelope:
-        resp = await self._send(method, path, params=params or None, json=json)
+    async def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None, slow: bool = False) -> Envelope:
+        kw: dict[str, Any] = {"params": params or None, "json": json}
+        if slow:
+            kw["timeout"] = self._slow_timeout
+        resp = await self._send(method, path, **kw)
         return Envelope.from_dict(resp.json())
 
     async def _request_bytes(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> bytes:
@@ -449,20 +552,27 @@ fs.writeFileSync(path.join(pyOut, "helious", "py.typed"), "");
 
 // ---------------------------------------------------------------- TypeScript
 
+function tsText(s) {
+  return s.replace(/\*\//g, "*\\/");
+}
+
 function tsDoc(e, indent = "  ") {
-  const lines = [e.summary + "."];
-  if (e.description) lines.push("", e.description);
+  const lines = [tsText(e.summary) + "."];
+  if (e.description) lines.push("", tsText(e.description));
   const params = [...e.pathParams, ...e.queryParams, ...(e.body || [])];
   if (params.length) {
     lines.push("");
-    for (const q of params) lines.push(`@param ${snakeToCamel(q.name)} ${q.description || (q.required ? "required." : "optional.")}`);
+    for (const p of e.pathParams) lines.push(`@param ${tsIdent(p.name)} ${tsText(p.description || "required.")}`);
+    if (e.queryParams.length || (e.body && e.body.length)) {
+      lines.push(`@param params ${[...e.queryParams, ...(e.body || [])].map((q) => tsIdent(q.name)).join(", ")}`);
+    }
   }
   lines.push("", `${e.verb} ${e.path}`);
   return `${indent}/**\n` + lines.map((l) => `${indent} *${l ? " " + l : ""}`).join("\n") + `\n${indent} */`;
 }
 
 function tsMethod(e) {
-  const pathArgs = e.pathParams.map((p) => `${snakeToCamel(p.name)}: ${TS_TYPES[p.type] || "string"}`);
+  const pathArgs = e.pathParams.map((p) => `${tsIdent(p.name)}: ${TS_TYPES[p.type] || "string"}`);
   const opt = [...e.queryParams, ...(e.body || [])];
   const typeName = e.name.split("_").map((s) => s[0].toUpperCase() + s.slice(1)).join("") + "Params";
   const hasOpts = opt.length > 0;
@@ -471,27 +581,28 @@ function tsMethod(e) {
   if (hasOpts) sig.push(`params${allOptional ? "?" : ""}: ${typeName}`);
   const ret = e.binary ? "Promise<ArrayBuffer>" : "Promise<Envelope>";
   let pathExpr = JSON.stringify(e.path);
-  if (e.pathParams.length) pathExpr = "`" + e.path.replace(/\{(\w+)\}/g, (_, n) => "${seg(" + snakeToCamel(n) + ")}") + "`";
-  const qMap = e.queryParams.map((q) => `${JSON.stringify(q.name)}: params?.${snakeToCamel(q.name)}`).join(", ");
+  if (e.pathParams.length) pathExpr = "`" + e.path.replace(/\{(\w+)\}/g, (_, n) => "${seg(" + tsIdent(n) + ")}") + "`";
+  const qMap = e.queryParams.map((q) => `${JSON.stringify(q.name)}: params?.${tsIdent(q.name)}`).join(", ");
+  const slow = e.slow ? ", slow: true" : "";
   const lines = [];
   if (hasOpts) {
     lines.push(`export interface ${typeName} {`);
     for (const q of opt) {
-      if (q.description) lines.push(`  /** ${q.description} */`);
-      lines.push(`  ${snakeToCamel(q.name)}${q.required ? "" : "?"}: ${TS_TYPES[q.type] || "string"};`);
+      if (q.description) lines.push(`  /** ${tsText(q.description)} */`);
+      lines.push(`  ${tsIdent(q.name)}${q.required ? "" : "?"}: ${TS_TYPES[q.type] || "string"};`);
     }
     lines.push("}", "");
   }
   const method = [];
   method.push(tsDoc(e));
-  method.push(`  ${e.name.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase())}(${sig.join(", ")}): ${ret} {`);
+  method.push(`  ${tsIdent(e.name)}(${sig.join(", ")}): ${ret} {`);
   if (e.body) {
-    const bMap = e.body.map((b) => `${JSON.stringify(b.name)}: params${b.required ? "" : "?"}.${snakeToCamel(b.name)}`).join(", ");
-    method.push(`    return this.request("${e.verb}", ${pathExpr}, { query: clean({ ${qMap} }), body: cleanBody({ ${bMap} }) });`);
+    const bMap = e.body.map((b) => `${JSON.stringify(b.name)}: params${b.required ? "" : "?"}.${tsIdent(b.name)}`).join(", ");
+    method.push(`    return this.request("${e.verb}", ${pathExpr}, { query: clean({ ${qMap} }), body: cleanBody({ ${bMap} })${slow} });`);
   } else if (e.binary) {
     method.push(`    return this.requestBytes("${e.verb}", ${pathExpr}, clean({ ${qMap} }));`);
   } else {
-    method.push(`    return this.request("${e.verb}", ${pathExpr}, { query: clean({ ${qMap} }) });`);
+    method.push(`    return this.request("${e.verb}", ${pathExpr}, { query: clean({ ${qMap} })${slow} });`);
   }
   method.push("  }");
   return { iface: lines.join("\n"), method: method.join("\n") };
@@ -506,7 +617,7 @@ const ts = `/**
  * forecast, the yield curve and its regime, the economic calendar, Fed odds and
  * the Helious news wire, from https://api.helious.io.
  *
- *     import { Helious } from "helious";
+ *     import { Helious } from "helious-api";
  *
  *     const client = new Helious();            // reads HELIOUS_API_KEY, or works keyless
  *     const r = await client.auctions({ tenor: "10y", limit: 3 });
@@ -516,15 +627,24 @@ const ts = `/**
  *
  * Every method resolves to the API's envelope: summary (the answer as a
  * sentence), source (who to credit and the page to link), data (the raw
- * payload) and meta. A non-2xx answer rejects with HeliousError carrying the
- * HTTP status and the API's error code.
+ * payload) and meta. A plan wall is not an error: the call resolves with
+ * data.locked set and next_step saying what the plan would need. A non-2xx
+ * answer rejects with HeliousError carrying the HTTP status and the API's
+ * error code; a timeout rejects with HeliousError code "timeout".
+ *
+ * Retries: GET requests are retried twice on a network failure or a
+ * 502/503/504, unless the server asks for a longer wait. POST requests (Ask
+ * Helious) are never re-sent, because a question is charged when it is
+ * answered.
  *
  * This file is generated from the public OpenAPI document by
  * tools/generate.mjs in the repository. Edit the generator, not this file.
  */
 
-export const VERSION = "${VERSION}";
+export const VERSION = "${TS_VERSION}";
 export const DEFAULT_BASE_URL = "${BASE}";
+export const DEFAULT_TIMEOUT_MS = 30000;
+export const SLOW_TIMEOUT_MS = 120000;
 
 export interface Source {
   name: string;
@@ -540,7 +660,7 @@ export interface Envelope<T = any> {
   summary: string;
   /** Who to credit and the page to link. */
   source: Source;
-  /** The raw payload, documented per endpoint at helious.io/developers. */
+  /** The raw payload, documented per endpoint at helious.io/developers. On a plan wall it carries locked: true and next_step. */
   data: T;
   meta?: Record<string, unknown>;
   plan_limit?: unknown;
@@ -548,6 +668,17 @@ export interface Envelope<T = any> {
   [key: string]: unknown;
 }
 
+/** True when the plan does not reach this answer. */
+export function isLocked(r: Envelope): boolean {
+  return !!(r && r.data && typeof r.data === "object" && (r.data as any).locked);
+}
+
+/**
+ * A non-2xx answer, or a timeout (status 0, code "timeout"). Codes the API
+ * sends: bad_key (401), rate_limited and out_of_credits (429), daily_cap,
+ * bad_request (400), bad_parameter (422), not_found (404), plan_limit (403,
+ * the squawk clip), clip_expired, ask_unavailable and ask_paused (503).
+ */
 export class HeliousError extends Error {
   status: number;
   code?: string;
@@ -564,19 +695,18 @@ export class HeliousError extends Error {
 }
 
 export interface HeliousOptions {
-  /** Your key. Defaults to process.env.HELIOUS_API_KEY; without one the API answers on the keyless allowance. */
+  /** Your key. Defaults to process.env.HELIOUS_API_KEY where that exists; without one the API answers on the keyless allowance. */
   apiKey?: string;
   baseUrl?: string;
-  /** Milliseconds before a request is abandoned. Default 30000. */
+  /** Milliseconds before a request is abandoned. Default 30000; Ask Helious uses at least 120000. */
   timeoutMs?: number;
-  /** Retries on network errors and 502/503/504. Default 2. */
+  /** Retries for GET requests on network errors and 502/503/504. Default 2. */
   maxRetries?: number;
   /** A fetch implementation, for runtimes without a global one. */
   fetch?: typeof fetch;
+  /** Sent outside browsers only; browsers do not allow the User-Agent header to be set. */
   userAgent?: string;
 }
-
-type Query = Record<string, string | number | boolean | undefined>;
 
 function clean(params: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};
@@ -599,68 +729,121 @@ function seg(value: string | number): string {
   return encodeURIComponent(String(value));
 }
 
+function envKey(): string | undefined {
+  try {
+    const env = (globalThis as any).process?.env as Record<string, string | undefined> | undefined;
+    return env?.HELIOUS_API_KEY;
+  } catch {
+    return undefined; // Deno without --allow-env throws on the read
+  }
+}
+
 const RETRY_STATUSES = new Set([502, 503, 504]);
+const MAX_RETRY_AFTER_S = 10;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface SendOptions {
+  query?: Record<string, string>;
+  body?: unknown;
+  accept?: string;
+  slow?: boolean;
+}
 
 export class Helious {
   readonly apiKey?: string;
   readonly baseUrl: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
-  private readonly fetchImpl: typeof fetch;
+  private readonly fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response>;
   private readonly headers: Record<string, string>;
 
   constructor(options: HeliousOptions = {}) {
-    const env = (globalThis as any).process?.env as Record<string, string | undefined> | undefined;
-    this.apiKey = options.apiKey ?? env?.HELIOUS_API_KEY;
+    this.apiKey = options.apiKey ?? envKey();
     this.baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\\/+$/, "");
-    this.timeoutMs = options.timeoutMs ?? 30000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? 2;
     const f = options.fetch ?? (typeof fetch === "function" ? fetch : undefined);
     if (!f) throw new Error("helious: no fetch available; pass one in options.fetch");
-    this.fetchImpl = f;
-    this.headers = { Accept: "application/json", "User-Agent": options.userAgent ?? \`helious-typescript/\${VERSION}\` };
+    // Never call fetch with this client as its receiver: browsers throw "Illegal invocation".
+    this.fetchImpl = (input, init) => f(input, init);
+    this.headers = { Accept: "application/json" };
+    const inBrowser = typeof (globalThis as any).document !== "undefined";
+    if (!inBrowser) this.headers["User-Agent"] = options.userAgent ?? \`helious-typescript/\${VERSION}\`;
     if (this.apiKey) this.headers.Authorization = \`Bearer \${this.apiKey}\`;
   }
 
-  private async send(method: string, path: string, query?: Record<string, string>, body?: unknown, accept?: string): Promise<Response> {
-    const url = new URL(this.baseUrl + path);
-    for (const [k, v] of Object.entries(query ?? {})) url.searchParams.set(k, v);
-    const headers: Record<string, string> = { ...this.headers };
-    if (accept) headers.Accept = accept;
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    let attempt = 0;
-    for (;;) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-      let resp: Response;
-      try {
-        resp = await this.fetchImpl(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
-      } catch (err) {
-        clearTimeout(timer);
-        if (attempt >= this.maxRetries) throw err;
-        await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
-        attempt++;
-        continue;
+  /** One attempt, the timeout covering the headers and the body read. */
+  private async attempt<T>(method: string, url: URL, headers: Record<string, string>, body: unknown, timeoutMs: number, consume: (resp: Response) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; resp: Response }> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // The deadline is raced against the whole exchange, so it holds even for a
+    // fetch that ignores the abort signal, and covers the body read.
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        reject(new HeliousError(0, \`timed out after \${timeoutMs} ms\`, "timeout"));
+      }, timeoutMs);
+    });
+    const exchange = (async () => {
+      const resp = await this.fetchImpl(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
+      if (!resp.ok) return { ok: false as const, resp };
+      return { ok: true as const, value: await consume(resp) };
+    })();
+    try {
+      return await Promise.race([exchange, deadline]);
+    } catch (err: any) {
+      if (err instanceof HeliousError) throw err;
+      if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
+        throw new HeliousError(0, \`timed out after \${timeoutMs} ms\`, "timeout");
       }
+      throw err;
+    } finally {
       clearTimeout(timer);
-      if (RETRY_STATUSES.has(resp.status) && attempt < this.maxRetries) {
-        await new Promise((r) => setTimeout(r, 500 * 2 ** attempt));
-        attempt++;
-        continue;
-      }
-      if (!resp.ok) await raiseFor(resp);
-      return resp;
+      exchange.catch(() => {}); // a late rejection after the deadline is not unhandled
     }
   }
 
-  private async request(method: string, path: string, opts: { query?: Record<string, string>; body?: unknown } = {}): Promise<Envelope> {
-    const resp = await this.send(method, path, opts.query, opts.body);
-    return (await resp.json()) as Envelope;
+  private async send<T>(method: string, path: string, opts: SendOptions, consume: (resp: Response) => Promise<T>): Promise<T> {
+    const url = new URL(this.baseUrl + path);
+    for (const [k, v] of Object.entries(opts.query ?? {})) url.searchParams.set(k, v);
+    const headers: Record<string, string> = { ...this.headers };
+    if (opts.accept) headers.Accept = opts.accept;
+    if (opts.body !== undefined) headers["Content-Type"] = "application/json";
+    const timeoutMs = opts.slow ? Math.max(this.timeoutMs, SLOW_TIMEOUT_MS) : this.timeoutMs;
+    const retriable = method === "GET";
+    let attempt = 0;
+    for (;;) {
+      let result: { ok: true; value: T } | { ok: false; resp: Response };
+      try {
+        result = await this.attempt(method, url, headers, opts.body, timeoutMs, consume);
+      } catch (err) {
+        // A timeout is a HeliousError and is never retried; other failures are network errors.
+        if (err instanceof HeliousError || !retriable || attempt >= this.maxRetries) throw err;
+        await sleep(500 * 2 ** attempt);
+        attempt++;
+        continue;
+      }
+      if (result.ok) return result.value;
+      const resp = result.resp;
+      if (retriable && attempt < this.maxRetries && RETRY_STATUSES.has(resp.status)) {
+        const ra = Number(resp.headers.get("retry-after"));
+        if (!(ra > MAX_RETRY_AFTER_S)) {
+          await sleep(500 * 2 ** attempt);
+          attempt++;
+          continue;
+        }
+      }
+      await raiseFor(resp);
+      throw new Error("unreachable");
+    }
   }
 
-  private async requestBytes(method: string, path: string, query?: Record<string, string>): Promise<ArrayBuffer> {
-    const resp = await this.send(method, path, query, undefined, "*/*");
-    return resp.arrayBuffer();
+  private request(method: string, path: string, opts: SendOptions = {}): Promise<Envelope> {
+    return this.send(method, path, opts, async (resp) => (await resp.json()) as Envelope);
+  }
+
+  private requestBytes(method: string, path: string, query?: Record<string, string>): Promise<ArrayBuffer> {
+    return this.send(method, path, { query, accept: "*/*" }, (resp) => resp.arrayBuffer());
   }
 
 ${tsParts.map((p) => p.method).join("\n\n")}
@@ -676,7 +859,7 @@ async function raiseFor(resp: Response): Promise<never> {
     const err = body?.error ?? body;
     if (err && typeof err === "object") {
       code = err.code ?? body.code;
-      message = err.message ?? body.message ?? message;
+      message = err.message ?? err.reason ?? body.message ?? body.reason ?? message;
     } else if (typeof err === "string") {
       message = err;
       code = body?.code;
@@ -699,9 +882,8 @@ fs.writeFileSync(path.join(tsOut, "src", "index.ts"), ts);
 // A methods table for both READMEs.
 const table = ["| Method | Endpoint | What it returns |", "|---|---|---|"];
 for (const e of endpoints) {
-  const tsName = e.name.replace(/_([a-z0-9])/g, (_, c) => c.toUpperCase());
-  table.push(`| \`${e.name}\` / \`${tsName}\` | ${e.verb} ${e.path} | ${e.summary} |`);
+  table.push(`| \`${e.name}\` / \`${tsIdent(e.name)}\` | ${e.verb} ${e.path} | ${e.summary} |`);
 }
 fs.writeFileSync(path.join(pyOut, "METHODS.md"), table.join("\n") + "\n");
 fs.writeFileSync(path.join(tsOut, "METHODS.md"), table.join("\n") + "\n");
-console.log(`generated ${endpoints.length} methods -> ${pyOut} and ${tsOut}`);
+console.log(`generated ${endpoints.length} methods -> ${pyOut} (${PY_VERSION}) and ${tsOut} (${TS_VERSION})`);

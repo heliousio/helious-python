@@ -1,4 +1,4 @@
-"""Smoke test on the free keyless endpoints only, so it costs no credits.
+"""Smoke test on the free endpoints only (/v1/access and /v1/build-plan), so it costs no credits.
 
     python tests/smoke.py
 """
@@ -26,17 +26,18 @@ def main() -> None:
         fail("access envelope is missing summary or source")
     print(f"PASS  access: {access.summary[:80]}")
 
-    series = client.series_list()
-    if not isinstance(series.data, dict) or "series" not in series.data:
-        fail("series_list data has no 'series' key")
-    print(f"PASS  series_list: {len(series.data['series'])} series")
+    plan = client.build_plan()
+    if not isinstance(plan.data, dict) or "recipes" not in plan.data:
+        fail("build_plan data has no 'recipes' key")
+    print(f"PASS  build_plan: {len(plan.data['recipes'])} recipes")
 
     try:
         client.series("no-such-series-xyz")
         fail("a bad slug did not raise")
     except HeliousError as e:
-        if e.status != 404:
-            fail(f"expected 404 for a bad slug, got {e.status}")
+        # 404 with budget, 429 out_of_credits once the keyless budget is spent: both are HeliousError.
+        if e.status not in (404, 429):
+            fail(f"expected 404 or 429 for a bad slug, got {e.status} {e.code}")
         print(f"PASS  error: {e.status} {e.code or ''}".rstrip())
 
     methods = [m for m in dir(Helious) if not m.startswith("_") and m not in ("close",)]

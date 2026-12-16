@@ -21,9 +21,9 @@ Every method returns the same envelope the API sends: `summary` (the answer as a
 
 ## Keys and plans
 
-Without a key the API answers on the keyless allowance: one day of history, the news feed an hour behind, a small monthly budget. A free account gives a key and more; paid plans serve live data and history. Pass the key as `Helious(api_key="hel_...")` or set `HELIOUS_API_KEY`. Plans and prices: [helious.io/pricing](https://helious.io/pricing).
+Without a key the API answers on the keyless allowance: one day of history, the news feed an hour behind, a small monthly budget shared by your network. A free account gives a key with its own monthly budget and the `fresh` flag; paid plans serve live data and history. Pass the key as `Helious(api_key="hel_...")` or set `HELIOUS_API_KEY`. Plans and prices: [helious.io/pricing](https://helious.io/pricing).
 
-On Free, Squawk and Starter, any call can take `fresh=True` to answer live once for 5 credits.
+On Free, Squawk and Starter, every data method can take `fresh=True` to answer live once for 5 credits.
 
 ## Methods
 
@@ -45,27 +45,42 @@ Each method's docstring carries the endpoint's description and every parameter, 
 ## Async
 
 ```python
+import asyncio
 from helious import AsyncHelious
 
-async with AsyncHelious() as client:
-    r = await client.calendar(days_ahead=3, country="US")
+async def main():
+    async with AsyncHelious() as client:
+        r = await client.calendar(days_ahead=3, country="US")
+        print(r.summary)
+
+asyncio.run(main())
 ```
 
 ## Errors
 
-A non-2xx answer raises `HeliousError` with `.status`, `.code` (`rate_limited`, `out_of_credits`, `plan_required`, `bad_request`, `not_found`), `.body` and `.retry_after`. Network errors and 502/503/504 are retried twice with backoff before they surface.
+A plan wall is not an error. When your plan does not reach an answer the call returns 200 with `data["locked"]` set and `data["next_step"]` saying what the plan would need; `r.locked` reads it.
+
+```python
+r = Helious().market_context()
+if r.locked:
+    print("this one needs Pro:", r.data.get("next_step"))
+```
+
+A non-2xx answer raises `HeliousError` with `.status`, `.code`, `.body` and `.retry_after`. The codes the API sends: `bad_key` (401), `rate_limited` and `out_of_credits` (429), `daily_cap`, `bad_request` (400), `bad_parameter` (422), `not_found` (404), `plan_limit` (403, the squawk clip), `clip_expired`, `ask_unavailable` and `ask_paused` (503).
 
 ```python
 from helious import Helious, HeliousError
 
 try:
-    r = Helious().market_context()
+    r = Helious().auctions(tenor="10y")
 except HeliousError as e:
-    if e.code == "plan_required":
-        print("this one needs Pro:", e.body)
+    if e.code == "out_of_credits":
+        print("budget spent until", e.body["error"].get("resets_on"))
     else:
         raise
 ```
+
+GET requests are retried twice on a connection failure or a 502/503/504, unless the server asks for a longer wait. `ask` is never re-sent: a question is charged when it is answered, so a timeout surfaces as `httpx.ReadTimeout` after 120 seconds and the question is not repeated. `ask` has no `stream` option; the API's streaming mode is server-sent events, which a JSON client does not read.
 
 ## Credit
 
@@ -81,7 +96,7 @@ node tools/generate.mjs openapi.json . ../helious-typescript
 python tests/smoke.py
 ```
 
-The smoke test calls only the free endpoints, so it costs no credits.
+The smoke test calls only `/v1/access` and `/v1/build-plan`, which are free, so it costs no credits.
 
 ## Links
 

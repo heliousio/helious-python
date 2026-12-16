@@ -14,8 +14,14 @@ the Helious news wire, from https://api.helious.io.
 
 Every method returns the API's envelope: "summary" (the answer as a
 sentence), "source" (who to credit and the page to link), "data" (the raw
-payload) and "meta". Errors raise HeliousError with the HTTP status
-and the API's error code.
+payload) and "meta". A plan wall is not an error: the call answers 200 with
+"data.locked" set and "next_step" saying what the plan would need. A non-2xx
+answer raises HeliousError with the HTTP status and the API's error code.
+
+Retries: GET requests are retried twice on a connection failure or a
+502/503/504, unless the server asks for a longer wait. POST requests (Ask
+Helious) are never re-sent, because a question is charged when it is
+answered.
 
 This file is generated from the public OpenAPI document by
 "tools/generate.mjs" in the repository. Edit the generator, not this file.
@@ -31,21 +37,27 @@ from urllib.parse import quote
 
 import httpx
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["Helious", "AsyncHelious", "Envelope", "Source", "HeliousError"]
 
 DEFAULT_BASE_URL = "https://api.helious.io"
+DEFAULT_TIMEOUT = 30.0
+SLOW_READ_TIMEOUT = 120.0
 _RETRY_STATUSES = {502, 503, 504}
+_MAX_RETRY_AFTER = 10.0
 
 
 class HeliousError(Exception):
     """A non-2xx answer from the API.
 
-    "status" is the HTTP status. "code" is the API's error code when it
-    sent one ("rate_limited", "out_of_credits", "plan_required",
-    "bad_request" and so on). "body" is the parsed JSON body, which for
-    "out_of_credits" carries "credits_left", "resets_on" and the links
-    to top up or upgrade.
+    "status" is the HTTP status. "code" is the API's error code when it sent
+    one: "bad_key" (401), "rate_limited" and "out_of_credits" (429),
+    "daily_cap", "bad_request" (400), "bad_parameter" (422), "not_found"
+    (404), "plan_limit" (403, the squawk clip), "clip_expired",
+    "ask_unavailable" and "ask_paused" (503). "body" is the parsed JSON body;
+    for "out_of_credits" it carries "credits_left", "resets_on" and the links
+    to top up or upgrade. "retry_after" is the Retry-After header in seconds
+    when the server sent one.
     """
 
     def __init__(self, status: int, message: str, code: str | None = None, body: Any = None, retry_after: float | None = None):
@@ -55,6 +67,9 @@ class HeliousError(Exception):
         self.message = message
         self.body = body
         self.retry_after = retry_after
+
+    def __reduce__(self):  # so the error survives pickling (multiprocessing, concurrent.futures)
+        return (HeliousError, (self.status, self.message, self.code, self.body, self.retry_after))
 
 
 @dataclass
@@ -105,6 +120,11 @@ class Envelope:
             raw=d,
         )
 
+    @property
+    def locked(self) -> bool:
+        """True when the plan does not reach this answer (the data carries "locked")."""
+        return bool(isinstance(self.data, dict) and self.data.get("locked"))
+
     def __getitem__(self, key: str) -> Any:
         return self.raw[key]
 
@@ -130,6 +150,16 @@ def _seg(value: Any) -> str:
     return quote(str(value), safe="")
 
 
+def _retry_after(resp: httpx.Response) -> float | None:
+    ra = resp.headers.get("retry-after")
+    if not ra:
+        return None
+    try:
+        return float(ra)
+    except ValueError:
+        return None
+
+
 def _raise_for(resp: httpx.Response) -> None:
     if 200 <= resp.status_code < 300:
         return
@@ -142,28 +172,33 @@ def _raise_for(resp: httpx.Response) -> None:
             err = body.get("error", body)
             if isinstance(err, dict):
                 code = err.get("code") or body.get("code")
-                message = err.get("message") or body.get("message") or message
+                message = err.get("message") or err.get("reason") or body.get("message") or body.get("reason") or message
             elif isinstance(err, str):
                 message = err
                 code = body.get("code")
     except ValueError:
         message = (resp.text or message)[:300]
-    retry_after = None
-    ra = resp.headers.get("retry-after")
-    if ra:
-        try:
-            retry_after = float(ra)
-        except ValueError:
-            retry_after = None
-    raise HeliousError(resp.status_code, message, code=code, body=body, retry_after=retry_after)
+    raise HeliousError(resp.status_code, message, code=code, body=body, retry_after=_retry_after(resp))
+
+
+def _may_retry(method: str, resp: httpx.Response | None, attempt: int, max_retries: int) -> bool:
+    """GET only, on 502/503/504, unless the server asks for a long wait."""
+    if method != "GET" or attempt >= max_retries or resp is None:
+        return False
+    if resp.status_code not in _RETRY_STATUSES:
+        return False
+    ra = _retry_after(resp)
+    return ra is None or ra <= _MAX_RETRY_AFTER
 
 
 class _Base:
-    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float = 30.0, max_retries: int = 2, user_agent: str | None = None):
+    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float = DEFAULT_TIMEOUT, max_retries: int = 2, user_agent: str | None = None):
         self.api_key = api_key if api_key is not None else os.environ.get("HELIOUS_API_KEY")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
+        # Ask Helious sends nothing until the answer is written, so its read timeout is longer.
+        self._slow_timeout = httpx.Timeout(timeout, read=max(timeout, SLOW_READ_TIMEOUT))
         self._headers = {
             "Accept": "application/json",
             "User-Agent": user_agent or f"helious-python/{__version__} httpx/{httpx.__version__}",
@@ -193,21 +228,25 @@ class Helious(_Base):
         while True:
             try:
                 resp = self._client.request(method, path, **kw)
-            except httpx.TransportError:
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # The request never reached the server, so a retry is safe for any method.
                 if attempt >= self.max_retries:
                     raise
                 time.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
-            if resp.status_code in _RETRY_STATUSES and attempt < self.max_retries:
+            if _may_retry(method, resp, attempt, self.max_retries):
                 time.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
             _raise_for(resp)
             return resp
 
-    def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None) -> Envelope:
-        resp = self._send(method, path, params=params or None, json=json)
+    def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None, slow: bool = False) -> Envelope:
+        kw: dict[str, Any] = {"params": params or None, "json": json}
+        if slow:
+            kw["timeout"] = self._slow_timeout
+        resp = self._send(method, path, **kw)
         return Envelope.from_dict(resp.json())
 
     def _request_bytes(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> bytes:
@@ -638,7 +677,7 @@ class Helious(_Base):
         params = _clean({"days": days, "fresh": fresh})
         return self._request("GET", "/v1/hormuz", params=params)
 
-    def ask(self, question: str, *, thread_id: str | None = None, tz: str | None = None, stream: bool | None = None) -> Envelope:
+    def ask(self, question: str, *, thread_id: str | None = None, tz: str | None = None) -> Envelope:
         """Ask Helious on the API: one typed question, Pro and Ultimate.
 
         The terminal's assistant, the same engine and the same credit wallet. Pro and Ultimate only: every other plan receives the upgrade steps in the normal envelope and spends nothing. Send a JSON body with question and, to continue a conversation, the thread_id an earlier answer returned. The default answer is one JSON envelope: the answer's first paragraph as the summary, then answer, thread_id, the sources it read, any charts and what was charged (also in meta and the X-Credits-Charged and X-Credits-Remaining headers). With stream=1 (or Accept: text/event-stream) the answer streams as the terminal's server-sent events: meta, thinking, delta, chart, sources, done, or wall, refused, error. The delta events are the draft as it is written; the text in done is the answer, with any words the draft dropped left out, and done carries credits_charged. A question costs 10 credits on Pro and nothing on Ultimate, which has a fair use of 100 questions a day shared with the terminal; at most 4 a minute on every plan. A refusal, a wall, an error and a JSON caller that hangs up before the answer is complete cost nothing.
@@ -647,13 +686,12 @@ class Helious(_Base):
             question: required.
             thread_id: optional.
             tz: An IANA zone for the clocks in the answer.
-            stream: optional.
 
         POST /v1/ask
         """
-        body = _body({"question": question, "thread_id": thread_id, "tz": tz, "stream": stream})
+        body = _body({"question": question, "thread_id": thread_id, "tz": tz})
         params = _clean({})
-        return self._request("POST", "/v1/ask", params=params, json=body)
+        return self._request("POST", "/v1/ask", params=params, json=body, slow=True)
 
     def squawk(self, *, limit: int | None = None) -> Envelope:
         """The spoken squawk: the lines read on air, with the clip to play.
@@ -704,21 +742,24 @@ class AsyncHelious(_Base):
         while True:
             try:
                 resp = await self._client.request(method, path, **kw)
-            except httpx.TransportError:
+            except (httpx.ConnectError, httpx.ConnectTimeout):
                 if attempt >= self.max_retries:
                     raise
                 await asyncio.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
-            if resp.status_code in _RETRY_STATUSES and attempt < self.max_retries:
+            if _may_retry(method, resp, attempt, self.max_retries):
                 await asyncio.sleep(0.5 * (2**attempt))
                 attempt += 1
                 continue
             _raise_for(resp)
             return resp
 
-    async def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None) -> Envelope:
-        resp = await self._send(method, path, params=params or None, json=json)
+    async def _request(self, method: str, path: str, *, params: dict[str, Any] | None = None, json: Any = None, slow: bool = False) -> Envelope:
+        kw: dict[str, Any] = {"params": params or None, "json": json}
+        if slow:
+            kw["timeout"] = self._slow_timeout
+        resp = await self._send(method, path, **kw)
         return Envelope.from_dict(resp.json())
 
     async def _request_bytes(self, method: str, path: str, *, params: dict[str, Any] | None = None) -> bytes:
@@ -1149,7 +1190,7 @@ class AsyncHelious(_Base):
         params = _clean({"days": days, "fresh": fresh})
         return await self._request("GET", "/v1/hormuz", params=params)
 
-    async def ask(self, question: str, *, thread_id: str | None = None, tz: str | None = None, stream: bool | None = None) -> Envelope:
+    async def ask(self, question: str, *, thread_id: str | None = None, tz: str | None = None) -> Envelope:
         """Ask Helious on the API: one typed question, Pro and Ultimate.
 
         The terminal's assistant, the same engine and the same credit wallet. Pro and Ultimate only: every other plan receives the upgrade steps in the normal envelope and spends nothing. Send a JSON body with question and, to continue a conversation, the thread_id an earlier answer returned. The default answer is one JSON envelope: the answer's first paragraph as the summary, then answer, thread_id, the sources it read, any charts and what was charged (also in meta and the X-Credits-Charged and X-Credits-Remaining headers). With stream=1 (or Accept: text/event-stream) the answer streams as the terminal's server-sent events: meta, thinking, delta, chart, sources, done, or wall, refused, error. The delta events are the draft as it is written; the text in done is the answer, with any words the draft dropped left out, and done carries credits_charged. A question costs 10 credits on Pro and nothing on Ultimate, which has a fair use of 100 questions a day shared with the terminal; at most 4 a minute on every plan. A refusal, a wall, an error and a JSON caller that hangs up before the answer is complete cost nothing.
@@ -1158,13 +1199,12 @@ class AsyncHelious(_Base):
             question: required.
             thread_id: optional.
             tz: An IANA zone for the clocks in the answer.
-            stream: optional.
 
         POST /v1/ask
         """
-        body = _body({"question": question, "thread_id": thread_id, "tz": tz, "stream": stream})
+        body = _body({"question": question, "thread_id": thread_id, "tz": tz})
         params = _clean({})
-        return await self._request("POST", "/v1/ask", params=params, json=body)
+        return await self._request("POST", "/v1/ask", params=params, json=body, slow=True)
 
     async def squawk(self, *, limit: int | None = None) -> Envelope:
         """The spoken squawk: the lines read on air, with the clip to play.
