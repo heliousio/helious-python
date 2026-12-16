@@ -29,8 +29,12 @@ function readVersion(file, pattern, fallback) {
   } catch {}
   return fallback;
 }
-const PY_VERSION = readVersion(path.join(pyOut, "pyproject.toml"), /^version\s*=\s*"([^"]+)"/m, "0.0.0");
-const TS_VERSION = readVersion(path.join(tsOut, "package.json"), /"version"\s*:\s*"([^"]+)"/, "0.0.0");
+const PY_VERSION = readVersion(path.join(pyOut, "pyproject.toml"), /^version\s*=\s*"([^"]+)"/m, null);
+const TS_VERSION = readVersion(path.join(tsOut, "package.json"), /"version"\s*:\s*"([^"]+)"/, null);
+if (!PY_VERSION || !TS_VERSION) {
+  console.error("cannot read the version: pyproject.toml must be in the Python output dir and package.json in the TypeScript one");
+  process.exit(1);
+}
 
 // path -> method name, in the order the docs present them.
 const NAMES = {
@@ -286,7 +290,7 @@ class HeliousError(Exception):
     """A non-2xx answer from the API.
 
     "status" is the HTTP status. "code" is the API's error code when it sent
-    one: "bad_key" (401), "rate_limited" and "out_of_credits" (429),
+    one. The codes include "bad_key" (401), "rate_limited" and "out_of_credits" (429),
     "daily_cap", "bad_request" (400), "bad_parameter" (422), "not_found"
     (404), "plan_limit" (403, the squawk clip), "clip_expired",
     "ask_unavailable" and "ask_paused" (503). "body" is the parsed JSON body;
@@ -304,7 +308,7 @@ class HeliousError(Exception):
         self.retry_after = retry_after
 
     def __reduce__(self):  # so the error survives pickling (multiprocessing, concurrent.futures)
-        return (HeliousError, (self.status, self.message, self.code, self.body, self.retry_after))
+        return (type(self), (self.status, self.message, self.code, self.body, self.retry_after))
 
 
 @dataclass
@@ -427,13 +431,15 @@ def _may_retry(method: str, resp: httpx.Response | None, attempt: int, max_retri
 
 
 class _Base:
-    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float = DEFAULT_TIMEOUT, max_retries: int = 2, user_agent: str | None = None):
+    def __init__(self, api_key: str | None = None, *, base_url: str = DEFAULT_BASE_URL, timeout: float | httpx.Timeout | None = DEFAULT_TIMEOUT, max_retries: int = 2, user_agent: str | None = None):
         self.api_key = api_key if api_key is not None else os.environ.get("HELIOUS_API_KEY")
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.max_retries = max_retries
         # Ask Helious sends nothing until the answer is written, so its read timeout is longer.
-        self._slow_timeout = httpx.Timeout(timeout, read=max(timeout, SLOW_READ_TIMEOUT))
+        base = timeout if isinstance(timeout, httpx.Timeout) else httpx.Timeout(timeout)
+        read = None if base.read is None else max(base.read, SLOW_READ_TIMEOUT)
+        self._slow_timeout = httpx.Timeout(connect=base.connect, read=read, write=base.write, pool=base.pool)
         self._headers = {
             "Accept": "application/json",
             "User-Agent": user_agent or f"helious-python/{__version__} httpx/{httpx.__version__}",
@@ -674,8 +680,8 @@ export function isLocked(r: Envelope): boolean {
 }
 
 /**
- * A non-2xx answer, or a timeout (status 0, code "timeout"). Codes the API
- * sends: bad_key (401), rate_limited and out_of_credits (429), daily_cap,
+ * A non-2xx answer, or a timeout (status 0, code "timeout"). The codes the API
+ * sends include bad_key (401), rate_limited and out_of_credits (429), daily_cap,
  * bad_request (400), bad_parameter (422), not_found (404), plan_limit (403,
  * the squawk clip), clip_expired, ask_unavailable and ask_paused (503).
  */
