@@ -746,6 +746,14 @@ function envKey(): string | undefined {
 
 const RETRY_STATUSES = new Set([502, 503, 504]);
 const MAX_RETRY_AFTER_S = 10;
+
+class NetworkFailure extends Error {
+  cause: unknown;
+  constructor(cause: unknown) {
+    super("network failure");
+    this.cause = cause;
+  }
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 interface SendOptions {
@@ -773,13 +781,13 @@ export class Helious {
     // Never call fetch with this client as its receiver: browsers throw "Illegal invocation".
     this.fetchImpl = (input, init) => f(input, init);
     this.headers = { Accept: "application/json" };
-    const inBrowser = typeof (globalThis as any).document !== "undefined";
+    const inBrowser = typeof (globalThis as any).document !== "undefined" || typeof (globalThis as any).WorkerGlobalScope !== "undefined";
     if (!inBrowser) this.headers["User-Agent"] = options.userAgent ?? \`helious-typescript/\${VERSION}\`;
     if (this.apiKey) this.headers.Authorization = \`Bearer \${this.apiKey}\`;
   }
 
-  /** One attempt, the timeout covering the headers and the body read. */
-  private async attempt<T>(method: string, url: URL, headers: Record<string, string>, body: unknown, timeoutMs: number, consume: (resp: Response) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; resp: Response }> {
+  /** One attempt, the timeout covering the headers and the body read, for answers and errors alike. */
+  private async attempt<T>(method: string, url: URL, headers: Record<string, string>, body: unknown, timeoutMs: number, consume: (resp: Response) => Promise<T>): Promise<{ ok: true; value: T } | { ok: false; resp: Response; text: string }> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     // The deadline is raced against the whole exchange, so it holds even for a
@@ -791,17 +799,20 @@ export class Helious {
       }, timeoutMs);
     });
     const exchange = (async () => {
-      const resp = await this.fetchImpl(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
-      if (!resp.ok) return { ok: false as const, resp };
+      let resp: Response;
+      try {
+        resp = await this.fetchImpl(url, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal: controller.signal });
+      } catch (err) {
+        throw new NetworkFailure(err); // nothing reached the server, or the connection dropped before the headers
+      }
+      if (!resp.ok) return { ok: false as const, resp, text: await resp.text() };
       return { ok: true as const, value: await consume(resp) };
     })();
     try {
       return await Promise.race([exchange, deadline]);
     } catch (err: any) {
       if (err instanceof HeliousError) throw err;
-      if (err && (err.name === "AbortError" || err.name === "TimeoutError")) {
-        throw new HeliousError(0, \`timed out after \${timeoutMs} ms\`, "timeout");
-      }
+      if (controller.signal.aborted) throw new HeliousError(0, \`timed out after \${timeoutMs} ms\`, "timeout");
       throw err;
     } finally {
       clearTimeout(timer);
@@ -819,12 +830,14 @@ export class Helious {
     const retriable = method === "GET";
     let attempt = 0;
     for (;;) {
-      let result: { ok: true; value: T } | { ok: false; resp: Response };
+      let result: { ok: true; value: T } | { ok: false; resp: Response; text: string };
       try {
         result = await this.attempt(method, url, headers, opts.body, timeoutMs, consume);
       } catch (err) {
-        // A timeout is a HeliousError and is never retried; other failures are network errors.
-        if (err instanceof HeliousError || !retriable || attempt >= this.maxRetries) throw err;
+        // Only a failure before any headers arrived is retried, and only for GET; a timeout,
+        // a dropped body or a bad JSON body is reported as it is.
+        if (!(err instanceof NetworkFailure)) throw err;
+        if (!retriable || attempt >= this.maxRetries) throw err.cause;
         await sleep(500 * 2 ** attempt);
         attempt++;
         continue;
@@ -839,8 +852,7 @@ export class Helious {
           continue;
         }
       }
-      await raiseFor(resp);
-      throw new Error("unreachable");
+      throw errorFrom(resp, result.text);
     }
   }
 
@@ -855,11 +867,10 @@ export class Helious {
 ${tsParts.map((p) => p.method).join("\n\n")}
 }
 
-async function raiseFor(resp: Response): Promise<never> {
+function errorFrom(resp: Response, text: string): HeliousError {
   let body: any = undefined;
   let code: string | undefined;
   let message = resp.statusText || "error";
-  const text = await resp.text();
   try {
     body = JSON.parse(text);
     const err = body?.error ?? body;
@@ -875,7 +886,7 @@ async function raiseFor(resp: Response): Promise<never> {
   }
   const ra = resp.headers.get("retry-after");
   const retryAfter = ra && !Number.isNaN(Number(ra)) ? Number(ra) : undefined;
-  throw new HeliousError(resp.status, message, code, body, retryAfter);
+  return new HeliousError(resp.status, message, code, body, retryAfter);
 }
 
 ${tsParts.map((p) => p.iface).filter(Boolean).join("\n")}

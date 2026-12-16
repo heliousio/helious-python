@@ -23,7 +23,7 @@ Every method returns the same envelope the API sends: `summary` (the answer as a
 
 Without a key the API answers on the keyless allowance: one day of history, the news feed an hour behind, a small monthly budget shared by your network. A free account gives a key with its own monthly budget and the `fresh` flag; paid plans serve live data and history. Pass the key as `Helious(api_key="hel_...")` or set `HELIOUS_API_KEY`. Plans and prices: [helious.io/pricing](https://helious.io/pricing).
 
-On Free, Squawk and Starter, every data method can take `fresh=True` to answer live once for 5 credits.
+On Free, Squawk and Starter, every data method apart from the squawk can take `fresh=True` to answer live once for 5 credits.
 
 ## Methods
 
