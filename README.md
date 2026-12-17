@@ -27,7 +27,7 @@ On Free, Squawk and Starter, every data method apart from the squawk can take `f
 
 ## Methods
 
-Thirty-two methods, one per public endpoint. The names follow the data, not the URL. See [METHODS.md](METHODS.md) for the full table.
+Thirty-two methods, one per public endpoint. The names follow the data, not the URL. See [METHODS.md](https://github.com/heliousio/helious-python/blob/main/METHODS.md) for the full table.
 
 | Area | Methods |
 |---|---|
@@ -66,7 +66,9 @@ if r.locked:
     print("this one needs Pro:", r.data.get("next_step"))
 ```
 
-A non-2xx answer raises `HeliousError` with `.status`, `.code`, `.body` and `.retry_after`. The codes the API sends include `bad_key` (401), `rate_limited` and `out_of_credits` (429), `daily_cap`, `bad_request` (400), `bad_parameter` (422), `not_found` (404), `plan_limit` (403, the squawk clip), `clip_expired`, `ask_unavailable` and `ask_paused` (503).
+A non-2xx answer raises `HeliousError` with `.status`, `.code`, `.body` and `.retry_after`. A 400 code names what was refused: `unknown_event`, `unknown_country`, `unknown_detail`, `unknown_extended`, `unknown_lane` and `not_in_record` are among them, and `ask` answers `bad_request` for a missing question or one over 600 characters. None of these 400s is charged. A parameter that does not parse, such as `limit="abc"`, or a `limit` below 1, is refused with 422 `bad_parameter` and is not charged. The other codes include `bad_key` (401), `rate_limited` and `out_of_credits` (429), `daily_cap`, `not_found` (404), `plan_limit` (403, the squawk clip), `clip_expired`, `ask_unavailable` and `ask_paused` (503).
+
+A network failure or a timeout is not a `HeliousError`. httpx raises its own exception (`httpx.ConnectError`, `httpx.ConnectTimeout`, `httpx.ReadTimeout` and so on); catch `httpx.TransportError` for all of them.
 
 ```python
 from helious import Helious, HeliousError
@@ -93,10 +95,11 @@ Each answer's `source.attribution` says how to credit it. The short form: name H
 ```
 curl -s https://helious.io/.well-known/openapi-public.json -o openapi.json
 node tools/generate.mjs openapi.json . ../helious-typescript
+python tests/params.py
 python tests/smoke.py
 ```
 
-The smoke test calls only `/v1/access` and `/v1/build-plan`, which are free, so it costs no credits.
+`tests/params.py` runs offline on a mock transport. The smoke test calls only `/v1/access` and `/v1/build-plan`, which are free, so it costs no credits.
 
 ## Links
 

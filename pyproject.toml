@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "helious"
-version = "0.1.2"
+version = "0.1.3"
 description = "Helious API client: US Treasury auction results with the tail, scored economic releases, the yield curve regime, the economic calendar, Fed odds and the Helious news wire."
 readme = "README.md"
 license = "MIT"
