@@ -255,7 +255,9 @@ Every method returns the API's envelope: "summary" (the answer as a
 sentence), "source" (who to credit and the page to link), "data" (the raw
 payload) and "meta". A plan wall is not an error: the call answers 200 with
 "data.locked" set and "next_step" saying what the plan would need. A non-2xx
-answer raises HeliousError with the HTTP status and the API's error code.
+answer raises HeliousError with the HTTP status and the API's error code. A
+network failure or a timeout raises the httpx exception itself
+(httpx.ConnectError, httpx.ReadTimeout and so on), not HeliousError.
 
 Retries: GET requests are retried twice on a connection failure or a
 502/503/504, unless the server asks for a longer wait. POST requests (Ask
@@ -290,8 +292,12 @@ class HeliousError(Exception):
     """A non-2xx answer from the API.
 
     "status" is the HTTP status. "code" is the API's error code when it sent
-    one. The codes include "bad_key" (401), "rate_limited" and "out_of_credits" (429),
-    "daily_cap", "bad_request" (400), "bad_parameter" (422), "not_found"
+    one. A 400 code names what was refused, such as "unknown_event",
+    "unknown_country", "unknown_detail", "unknown_extended", "unknown_lane" or
+    "not_in_record"; ask answers "bad_request" (400) for a missing or
+    too-long question. A parameter that does not parse (limit="abc") is
+    "bad_parameter" (422). The other codes include "bad_key" (401),
+    "rate_limited" and "out_of_credits" (429), "daily_cap", "not_found"
     (404), "plan_limit" (403, the squawk clip), "clip_expired",
     "ask_unavailable" and "ask_paused" (503). "body" is the parsed JSON body;
     for "out_of_credits" it carries "credits_left", "resets_on" and the links
@@ -562,6 +568,15 @@ function tsText(s) {
   return s.replace(/\*\//g, "*\\/");
 }
 
+// A method with no path argument whose one required parameter is a string also
+// takes that string on its own: calendarHistory("cpi") as well as
+// calendarHistory({ event: "cpi" }), the way the Python client takes it.
+function tsShorthand(e) {
+  if (e.pathParams.length) return null;
+  const req = [...e.queryParams, ...(e.body || [])].filter((q) => q.required);
+  return req.length === 1 && (req[0].type || "string") === "string" ? req[0] : null;
+}
+
 function tsDoc(e, indent = "  ") {
   const lines = [tsText(e.summary) + "."];
   if (e.description) lines.push("", tsText(e.description));
@@ -570,7 +585,8 @@ function tsDoc(e, indent = "  ") {
     lines.push("");
     for (const p of e.pathParams) lines.push(`@param ${tsIdent(p.name)} ${tsText(p.description || "required.")}`);
     if (e.queryParams.length || (e.body && e.body.length)) {
-      lines.push(`@param params ${[...e.queryParams, ...(e.body || [])].map((q) => tsIdent(q.name)).join(", ")}`);
+      const short = tsShorthand(e);
+      lines.push(`@param params ${[...e.queryParams, ...(e.body || [])].map((q) => tsIdent(q.name)).join(", ")}${short ? ` (or ${tsIdent(short.name)} alone, as a string)` : ""}`);
     }
   }
   lines.push("", `${e.verb} ${e.path}`);
@@ -584,11 +600,19 @@ function tsMethod(e) {
   const hasOpts = opt.length > 0;
   const allOptional = opt.every((q) => !q.required);
   const sig = [...pathArgs];
-  if (hasOpts) sig.push(`params${allOptional ? "?" : ""}: ${typeName}`);
+  const short = tsShorthand(e);
+  if (hasOpts) sig.push(`params${allOptional ? "?" : ""}: ${typeName}${short ? " | string" : ""}`);
   const ret = e.binary ? "Promise<ArrayBuffer>" : "Promise<Envelope>";
   let pathExpr = JSON.stringify(e.path);
   if (e.pathParams.length) pathExpr = "`" + e.path.replace(/\{(\w+)\}/g, (_, n) => "${seg(" + tsIdent(n) + ")}") + "`";
-  const qMap = e.queryParams.map((q) => `${JSON.stringify(q.name)}: params?.${tsIdent(q.name)}`).join(", ");
+  // Each method reads its options through readParams: the camelCase key, else the
+  // API's own snake_case name (days_ahead, as the REST docs, the Python client and
+  // the MCP tools spell it), and any other key is refused before a request is sent.
+  const keyMap = opt.map((q) => `${tsIdent(q.name)}: ${JSON.stringify(q.name)}`).join(", ");
+  const reqList = opt.filter((q) => q.required).map((q) => JSON.stringify(tsIdent(q.name))).join(", ");
+  const readArgs = [JSON.stringify(tsIdent(e.name)), "params", `{ ${keyMap} }`, `[${reqList}]`];
+  if (short) readArgs.push(JSON.stringify(tsIdent(short.name)));
+  const qMap = e.queryParams.map((q) => `${JSON.stringify(q.name)}: p.${tsIdent(q.name)}`).join(", ");
   const slow = e.slow ? ", slow: true" : "";
   const lines = [];
   if (hasOpts) {
@@ -601,9 +625,10 @@ function tsMethod(e) {
   }
   const method = [];
   method.push(tsDoc(e));
-  method.push(`  ${tsIdent(e.name)}(${sig.join(", ")}): ${ret} {`);
+  method.push(`  ${hasOpts ? "async " : ""}${tsIdent(e.name)}(${sig.join(", ")}): ${ret} {`);
+  if (hasOpts) method.push(`    const p = readParams(${readArgs.join(", ")});`);
   if (e.body) {
-    const bMap = e.body.map((b) => `${JSON.stringify(b.name)}: params${b.required ? "" : "?"}.${tsIdent(b.name)}`).join(", ");
+    const bMap = e.body.map((b) => `${JSON.stringify(b.name)}: p.${tsIdent(b.name)}`).join(", ");
     method.push(`    return this.request("${e.verb}", ${pathExpr}, { query: clean({ ${qMap} }), body: cleanBody({ ${bMap} })${slow} });`);
   } else if (e.binary) {
     method.push(`    return this.requestBytes("${e.verb}", ${pathExpr}, clean({ ${qMap} }));`);
@@ -636,7 +661,11 @@ const ts = `/**
  * payload) and meta. A plan wall is not an error: the call resolves with
  * data.locked set and next_step saying what the plan would need. A non-2xx
  * answer rejects with HeliousError carrying the HTTP status and the API's
- * error code; a timeout rejects with HeliousError code "timeout".
+ * error code; a timeout rejects with HeliousError code "timeout". A network
+ * failure rejects with the error the runtime's fetch threw (a TypeError in
+ * Node). An option the method does not take throws a TypeError before any
+ * request; options read as camelCase (daysAhead) or the API's snake_case
+ * (days_ahead).
  *
  * Retries: GET requests are retried twice on a network failure or a
  * 502/503/504, unless the server asks for a longer wait. POST requests (Ask
@@ -680,10 +709,14 @@ export function isLocked(r: Envelope): boolean {
 }
 
 /**
- * A non-2xx answer, or a timeout (status 0, code "timeout"). The codes the API
- * sends include bad_key (401), rate_limited and out_of_credits (429), daily_cap,
- * bad_request (400), bad_parameter (422), not_found (404), plan_limit (403,
- * the squawk clip), clip_expired, ask_unavailable and ask_paused (503).
+ * A non-2xx answer, or a timeout (status 0, code "timeout"). A 400 code names
+ * what was refused, such as unknown_event, unknown_country, unknown_detail,
+ * unknown_extended, unknown_lane or not_in_record; ask answers bad_request
+ * (400) for a missing or too-long question. A parameter that does not parse
+ * (limit "abc") is bad_parameter (422). The other codes include bad_key (401),
+ * rate_limited and out_of_credits (429), daily_cap, not_found (404),
+ * plan_limit (403, the squawk clip), clip_expired, ask_unavailable and
+ * ask_paused (503).
  */
 export class HeliousError extends Error {
   status: number;
@@ -733,6 +766,38 @@ function cleanBody(fields: Record<string, unknown>): Record<string, unknown> {
 
 function seg(value: string | number): string {
   return encodeURIComponent(String(value));
+}
+
+/**
+ * A method's options, read once before any request: each camelCase key, else
+ * the API's snake_case name for it (daysAhead or days_ahead). A key that is
+ * neither, or a required option left out, throws a TypeError, so a typo is
+ * never sent as a request that is charged and answers the default.
+ */
+function readParams(method: string, params: unknown, keys: Record<string, string>, required: string[], shorthand?: string): Record<string, unknown> {
+  if (shorthand !== undefined && typeof params === "string") params = { [shorthand]: params };
+  if (params === undefined || params === null) params = {};
+  if (typeof params !== "object" || Array.isArray(params)) {
+    throw new TypeError(\`helious: \${method}() takes an options object\${shorthand ? \` or the \${shorthand} as a string\` : ""}, not \${Array.isArray(params) ? "an array" : typeof params}\`);
+  }
+  const given = params as Record<string, unknown>;
+  const known = new Set<string>();
+  for (const [camel, snake] of Object.entries(keys)) known.add(camel).add(snake);
+  const unknown = Object.keys(given).filter((k) => !known.has(k));
+  if (unknown.length) {
+    const names = Object.keys(keys);
+    const snakes = Object.entries(keys).filter(([c, s]) => c !== s).map(([, s]) => s);
+    throw new TypeError(
+      \`helious: \${method}() has no option \${unknown.map((k) => JSON.stringify(k)).join(", ")}. \` +
+        \`It takes \${names.length ? names.join(", ") : "no options"}\${snakes.length ? \` (or the API's names: \${snakes.join(", ")})\` : ""}.\`,
+    );
+  }
+  const out: Record<string, unknown> = {};
+  for (const [camel, snake] of Object.entries(keys)) out[camel] = given[camel] !== undefined && given[camel] !== null ? given[camel] : given[snake];
+  for (const r of required) {
+    if (out[r] === undefined || out[r] === null) throw new TypeError(\`helious: \${method}() needs \${r}\`);
+  }
+  return out;
 }
 
 function envKey(): string | undefined {

@@ -16,7 +16,9 @@ Every method returns the API's envelope: "summary" (the answer as a
 sentence), "source" (who to credit and the page to link), "data" (the raw
 payload) and "meta". A plan wall is not an error: the call answers 200 with
 "data.locked" set and "next_step" saying what the plan would need. A non-2xx
-answer raises HeliousError with the HTTP status and the API's error code.
+answer raises HeliousError with the HTTP status and the API's error code. A
+network failure or a timeout raises the httpx exception itself
+(httpx.ConnectError, httpx.ReadTimeout and so on), not HeliousError.
 
 Retries: GET requests are retried twice on a connection failure or a
 502/503/504, unless the server asks for a longer wait. POST requests (Ask
@@ -37,7 +39,7 @@ from urllib.parse import quote
 
 import httpx
 
-__version__ = "0.1.2"
+__version__ = "0.1.3"
 __all__ = ["Helious", "AsyncHelious", "Envelope", "Source", "HeliousError"]
 
 DEFAULT_BASE_URL = "https://api.helious.io"
@@ -51,8 +53,12 @@ class HeliousError(Exception):
     """A non-2xx answer from the API.
 
     "status" is the HTTP status. "code" is the API's error code when it sent
-    one. The codes include "bad_key" (401), "rate_limited" and "out_of_credits" (429),
-    "daily_cap", "bad_request" (400), "bad_parameter" (422), "not_found"
+    one. A 400 code names what was refused, such as "unknown_event",
+    "unknown_country", "unknown_detail", "unknown_extended", "unknown_lane" or
+    "not_in_record"; ask answers "bad_request" (400) for a missing or
+    too-long question. A parameter that does not parse (limit="abc") is
+    "bad_parameter" (422). The other codes include "bad_key" (401),
+    "rate_limited" and "out_of_credits" (429), "daily_cap", "not_found"
     (404), "plan_limit" (403, the squawk clip), "clip_expired",
     "ask_unavailable" and "ask_paused" (503). "body" is the parsed JSON body;
     for "out_of_credits" it carries "credits_left", "resets_on" and the links
